@@ -447,6 +447,12 @@ class CodexRunner:
                 agent_id=agent_id if is_coop else None,
                 git_enabled=use_git,
             )
+        # Optional text appended to the task prompt, e.g. a delegation
+        # directive for sub-agent runs.  A separate experimental condition:
+        # record it with the run.
+        suffix = str((config or {}).get("instruction_suffix") or "").strip()
+        if suffix:
+            instruction = f"{instruction.rstrip()}\n\n{suffix}\n"
         setup_script = SETUP_SCRIPT_PATH.read_text()
         coop_msg_source = COOP_MSG_SCRIPT_PATH.read_text() if is_coop else None
         install_team_cli = bool(team_session and (team_session.config.task_list or team_session.config.protocol))

@@ -155,6 +155,7 @@ Per-run options go in an `--agent-config` YAML file:
 | `model_context_window` | tokens | `max_model_len` from the server's `/v1/models` |
 | `codex_timeout` | seconds before codex is stopped | 7200 (no in-container stop) |
 | `codex_version` | npm version of `@openai/codex` | `0.157.1`, or host `CODEX_VERSION` |
+| `instruction_suffix` | text appended to the task prompt | none |
 
 ### Solo, sub-agents off
 
@@ -172,6 +173,29 @@ printf 'subagents: 4\ncodex_timeout: 1800\n' > codex-sub.yaml
 cooperbench run -n qwen-codex-solo-sub -a codex -m qwen38-27b-fp8 \
   --base-url http://172.17.0.1:18000 --agent-config codex-sub.yaml \
   --setting solo -s flash -r samuelcolvin_dirty_equals_task -t 43 -f 2,3
+```
+
+vLLM rejects the `agent_message` input item Codex uses to hand a child
+its task and to return its result, so sub-agent runs go through a small
+rewriting proxy that turns those items into user messages:
+
+```bash
+python3 scripts/agentmsg_proxy.py --listen 172.17.0.1:18001 \
+  --upstream http://172.17.0.1:18000 &
+# then use --base-url http://172.17.0.1:18001
+```
+
+A model may not delegate on its own. To direct it, add a suffix to the
+task prompt and report it as its own condition:
+
+```bash
+cat > codex-sub-directed.yaml <<'YAML'
+subagents: 4
+codex_timeout: 1800
+instruction_suffix: >-
+  Implement each feature in its own sub-agent, running in parallel, then
+  integrate their work and check that both features work together.
+YAML
 ```
 
 ### Coop
