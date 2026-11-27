@@ -152,6 +152,7 @@ Per-run options go in an `--agent-config` YAML file:
 | Key | Values | Default |
 | --- | --- | --- |
 | `subagents` | `off`, `on`, or N (on, at most N concurrent children) | `off` on this path |
+| `subagents_backend` | `v2` (multi-agent V2) or `v1` (the older backend) | `v2` |
 | `model_context_window` | tokens | `max_model_len` from the server's `/v1/models` |
 | `codex_timeout` | seconds before codex is stopped | 7200 (no in-container stop) |
 | `codex_version` | npm version of `@openai/codex` | `0.157.1`, or host `CODEX_VERSION` |
@@ -176,14 +177,26 @@ cooperbench run -n qwen-codex-solo-sub -a codex -m qwen38-27b-fp8 \
 ```
 
 vLLM rejects the `agent_message` input item Codex uses to hand a child
-its task and to return its result, so sub-agent runs go through a small
-rewriting proxy that turns those items into user messages:
+its task and to return its result, so sub-agent runs on the default V2
+backend go through a small rewriting proxy that turns those items into
+user messages:
 
 ```bash
 python3 scripts/agentmsg_proxy.py --listen 172.17.0.1:18001 \
   --upstream http://172.17.0.1:18000 &
 # then use --base-url http://172.17.0.1:18001
 ```
+
+`subagents_backend: v1` selects Codex's older sub-agent backend, which
+sends no `agent_message` items (checked against a stub server, not yet
+against vLLM): the child gets its task as a user message, and the parent
+gets the result in the `wait_agent` output plus a user message
+`<subagent_notification>`. Its tools sit in a `multi_agent_v1` namespace
+(`spawn_agent`, `wait_agent`, `send_input`, `close_agent`,
+`resume_agent`). It has no delegation-mode hint, and its `spawn_agent`
+description says not to spawn unless the user asks, so it is a different
+condition from V2. Its cap of N counts children until `close_agent`,
+whereas V2 unloads finished children itself.
 
 A model may not delegate on its own. To direct it, add a suffix to the
 task prompt and report it as its own condition:
@@ -222,8 +235,10 @@ gets a `local` provider (`wire_api = "responses"`, placeholder key in
 login shells, analytics and the update check off, the context window, and
 the sub-agent block. Sub-agents on renders what ARIES renders: `[agents]
 enabled = true`, `max_concurrent_threads_per_session = N`, and
-`[features.multi_agent_v2]` with Codex's proactive delegation hint. Off is
-`[agents] enabled = false`. `codex exec` keeps `--json`.
+`[features.multi_agent_v2]` with Codex's proactive delegation hint;
+`subagents_backend: v1` instead renders `[features] multi_agent = true`,
+`multi_agent_v2 = false`. Off is `[agents] enabled = false`. `codex exec`
+keeps `--json`.
 
 ### Logs
 
@@ -232,15 +247,16 @@ enabled = true`, `max_concurrent_threads_per_session = N`, and
 - `<agent>_sessions/rollout-*.jsonl`: one Codex session record per thread,
   with every model input and tool call. A child's first line
   (`session_meta`) carries `parent_thread_id`, `thread_source:
-  "subagent"` and `agent_path` (e.g. `/root/child1`); the parent's has
-  neither. Children run in the same container and working tree.
+  "subagent"` and `agent_path` (e.g. `/root/child1`; null under v1, where
+  the turn metadata's `agent_name` is `/root` for children too); the
+  parent's has neither. Children run in the same container and working tree.
 
 ### Sub-agent tool format
 
 Codex sends the collaboration tools (`spawn_agent`, `wait_agent`,
 `send_message`, ...) as one Responses tool of type `namespace`. The server
 must present them to the model and return calls with `namespace:
-"collaboration"`; vLLM does this by flattening names to
+"collaboration"` (`"multi_agent_v1"` under v1); vLLM does this by flattening names to
 `collaboration__spawn_agent` and mapping calls back. A call returned as a
 bare `spawn_agent` is rejected by Codex (`unsupported call:
 spawn_agent` on stderr).

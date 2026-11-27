@@ -18,6 +18,7 @@ from cooperbench.agents.codex.adapter import (
     PROACTIVE_DELEGATION_TEXT,
     _azure_config_toml,
     _parse_subagents,
+    _parse_subagents_backend,
     _subagents_config_toml,
     resolve_azure_config,
     resolve_credentials,
@@ -499,6 +500,25 @@ class TestLocalEndpoint:
         assert _parse_subagents(4) == (True, 4)
         assert _parse_subagents("2") == (True, 2)
         assert _parse_subagents(0) == (False, 0)
+
+    def test_subagents_v1_backend_from_config(self, fake_env_factory, monkeypatch, tmp_path):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://localhost:8000")
+        env = fake_env_factory(self._responses(_stream(steps=1)))
+        self._run(env, tmp_path, config={"subagents": 3, "subagents_backend": "v1"})
+
+        joined = "\n".join(env.executed)
+        assert "[agents]\nenabled = true\nmax_concurrent_threads_per_session = 3" in joined
+        assert "[features]\nmulti_agent = true\nmulti_agent_v2 = false" in joined
+        assert "[features.multi_agent_v2]" not in joined
+        assert "multi_agent_mode_hint_text" not in joined
+
+    def test_subagents_backend_rendering(self):
+        assert _subagents_config_toml(True, 2) == _subagents_config_toml(True, 2, backend="v2")
+        assert _subagents_config_toml(False, 0, backend="v1") == "[agents]\nenabled = false\n"
+        assert _parse_subagents_backend(None) == "v2"
+        assert _parse_subagents_backend("V1") == "v1"
+        with pytest.raises(ValueError):
+            _parse_subagents_backend("v3")
 
     def test_hint_text_is_one_toml_string(self):
         toml = _subagents_config_toml(True, 0)

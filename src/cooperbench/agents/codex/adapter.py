@@ -31,6 +31,7 @@ Local endpoint (vLLM or any server with streaming ``/v1/responses``):
 provider, with ``--json`` kept on and ``localhost`` rewritten to
 ``host.docker.internal``.  ``--agent-config`` YAML keys for this path:
 ``subagents`` (off, on, or the max number of concurrent children),
+``subagents_backend`` (``v2``, the default, or ``v1``),
 ``model_context_window``, ``codex_version`` and ``codex_timeout`` (s).
 Codex's own session records (``$CODEX_HOME/sessions/**/rollout-*.jsonl``)
 are copied into the run's log directory on every path.
@@ -251,13 +252,25 @@ def _parse_subagents(value: Any) -> tuple[bool, int]:
     return _parse_subagents(int(text))
 
 
-def _subagents_config_toml(enabled: bool, max_concurrent: int) -> str:
-    """Codex's native sub-agent switch, rendered as ARIES renders it:
-    the multi-agent V2 backend plus the proactive delegation mode hint."""
+def _parse_subagents_backend(value: Any) -> str:
+    """``v2`` (default) or ``v1``; anything else raises ``ValueError``."""
+    text = str(value or "v2").strip().lower()
+    if text not in ("v1", "v2"):
+        raise ValueError(f"subagents_backend must be v1 or v2, got {value!r}")
+    return text
+
+
+def _subagents_config_toml(enabled: bool, max_concurrent: int, backend: str = "v2") -> str:
+    """Codex's native sub-agent switch.  ``v2`` renders what ARIES renders:
+    the multi-agent V2 backend plus the proactive delegation mode hint.
+    ``v1`` renders the older backend (``multi_agent`` on, V2 off), which
+    has no mode hint; a cap of N counts children until ``close_agent``."""
     out = f"[agents]\nenabled = {'true' if enabled else 'false'}\n"
     if enabled and max_concurrent > 0:
         out += f"max_concurrent_threads_per_session = {max_concurrent}\n"
-    if enabled:
+    if enabled and backend == "v1":
+        out += "\n[features]\nmulti_agent = true\nmulti_agent_v2 = false\n"
+    elif enabled:
         out += (
             "\n[features.multi_agent_v2]\nenabled = true\n"
             f"multi_agent_mode_hint_text = {json.dumps(PROACTIVE_DELEGATION_TEXT)}\n"
@@ -530,7 +543,12 @@ class CodexRunner:
             # Codex enables sub-agents by default; the local path always
             # renders the choice (default off), other paths only when set.
             if local or "subagents" in config:
-                toml_parts.append(_subagents_config_toml(*_parse_subagents(config.get("subagents", False))))
+                toml_parts.append(
+                    _subagents_config_toml(
+                        *_parse_subagents(config.get("subagents", False)),
+                        backend=_parse_subagents_backend(config.get("subagents_backend")),
+                    )
+                )
             if install_mcp:
                 write_file_in_container(env, CONTAINER_TEAM_MCP_PATH, TEAM_MCP_SCRIPT_PATH.read_text())
                 # Codex's MCP config lives in config.toml.
