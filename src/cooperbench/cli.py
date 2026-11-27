@@ -250,7 +250,9 @@ def main():
             "Anthropic-compatible base URL for the model endpoint "
             "(forwarded to the agent as ANTHROPIC_BASE_URL). vLLM v0.17.1+ "
             "exposes /v1/messages natively, so this can point straight at "
-            "a vLLM server; no proxy needed. Example: "
+            "a vLLM server; no proxy needed. With -a codex it is an "
+            "OpenAI Responses endpoint (/v1 appended if missing); see "
+            "docs/QWEN_LOCAL.md. Example: "
             "https://your-vllm-host.example.com"
         ),
     )

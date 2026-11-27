@@ -35,7 +35,9 @@ if ! command -v npm >/dev/null 2>&1; then
     _retry apt-get install -y --no-install-recommends nodejs >/dev/null
 fi
 
-VERSION="${CODEX_VERSION:-latest}"
+# Pinned to the version the local-endpoint path is tested with; the
+# adapter passes CODEX_VERSION (config codex_version or host env) here.
+VERSION="${CODEX_VERSION:-0.157.1}"
 npm install -g --silent "@openai/codex@${VERSION}"
 codex --version
 

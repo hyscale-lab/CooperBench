@@ -15,9 +15,13 @@ import pytest
 
 from cooperbench.agents import AgentResult, get_runner, list_agents
 from cooperbench.agents.codex.adapter import (
+    PROACTIVE_DELEGATION_TEXT,
     _azure_config_toml,
+    _parse_subagents,
+    _subagents_config_toml,
     resolve_azure_config,
     resolve_credentials,
+    resolve_local_endpoint,
 )
 
 
@@ -76,6 +80,9 @@ def _clear_azure_env(monkeypatch):
     Azure tests re-set them explicitly."""
     monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("AZURE_OPENAI_ENDPOINT", raising=False)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("CODEX_VERSION", raising=False)
 
 
 def _stream(steps: int = 1, error: bool = False, message: str = "") -> str:
@@ -416,3 +423,84 @@ class TestAdapterRun:
         # Git setup ran before codex.
         assert "git remote add team git://cooperbench-git:9418/abc/repo.git" in joined
         assert "git checkout -b agent1" in joined
+
+
+class TestLocalEndpoint:
+    """``--base-url`` points codex at a self-hosted Responses server."""
+
+    def _responses(self, stream_text: str):
+        return {
+            "cb-setup.sh": {"output": "installed\n", "returncode": 0},
+            "codex exec": {"output": "", "returncode": 0},
+            "codex-stream.jsonl": {"output": stream_text, "returncode": 0},
+            "sessions -name": {"output": "/opt/codex-home/sessions/2026/11/27/rollout-a.jsonl\n", "returncode": 0},
+            "rollout-a.jsonl": {"output": '{"type":"session_meta"}\n', "returncode": 0},
+            "patch.txt": {"output": "", "returncode": 0},
+        }
+
+    def _run(self, env, tmp_path, config=None):
+        with (
+            mock_patch("cooperbench.agents.codex.adapter._build_environment", return_value=env) as build,
+            mock_patch("cooperbench.agents.codex.adapter._probe_context_window", return_value=262144),
+        ):
+            result = get_runner("codex").run(
+                task="t",
+                image="cooperbench/example:task1",
+                model_name="Qwen/Qwen3.5-9B",
+                config=config,
+                log_dir=str(tmp_path),
+            )
+        return result, build
+
+    def test_resolve_appends_v1_and_rewrites_localhost(self, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://localhost:8000/")
+        local = resolve_local_endpoint()
+        assert local["host_url"] == "http://localhost:8000/v1"
+        assert local["container_url"] == "http://host.docker.internal:8000/v1"
+        assert local["api_key"] == "sk-placeholder"
+
+    def test_run_renders_provider_keeps_json_and_harvests(self, fake_env_factory, monkeypatch, tmp_path):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-real")
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:8000/v1")
+        env = fake_env_factory(self._responses(_stream(steps=2)))
+        result, build = self._run(env, tmp_path)
+
+        joined = "\n".join(env.executed)
+        assert 'model_provider = "local"' in joined
+        assert 'base_url = "http://host.docker.internal:8000/v1"' in joined
+        assert "model_context_window = 262144" in joined
+        assert "[agents]\nenabled = false" in joined
+        assert "auth.json" not in joined
+        assert "CODEX_VERSION=0.157.1 bash" in joined
+        cmd = next(c for c in env.executed if "codex exec" in c)
+        assert "--json" in cmd
+        assert "--model Qwen/Qwen3.5-9B" in cmd
+        assert "LOCAL_MODEL_API_KEY=sk-placeholder" in cmd
+        assert "sk-real" not in joined
+        assert "--add-host=host.docker.internal:host-gateway" in build.call_args.kwargs["extra_run_args"]
+        assert result.status == "Submitted"
+        assert (tmp_path / "agent_sessions" / "rollout-a.jsonl").read_text().startswith('{"type":"session_meta"}')
+
+    def test_subagents_and_timeout_from_config(self, fake_env_factory, monkeypatch, tmp_path):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://localhost:8000")
+        env = fake_env_factory(self._responses(_stream(steps=1)))
+        self._run(env, tmp_path, config={"subagents": 3, "codex_timeout": 1500, "codex_version": "0.158.0"})
+
+        joined = "\n".join(env.executed)
+        assert "[agents]\nenabled = true\nmax_concurrent_threads_per_session = 3" in joined
+        assert "[features.multi_agent_v2]" in joined
+        assert "CODEX_VERSION=0.158.0 bash" in joined
+        assert "timeout -k 30 1500 codex exec" in next(c for c in env.executed if "codex exec" in c)
+
+    def test_parse_subagents(self):
+        assert _parse_subagents(False) == (False, 0)
+        assert _parse_subagents("off") == (False, 0)
+        assert _parse_subagents("on") == (True, 0)
+        assert _parse_subagents(4) == (True, 4)
+        assert _parse_subagents("2") == (True, 2)
+        assert _parse_subagents(0) == (False, 0)
+
+    def test_hint_text_is_one_toml_string(self):
+        toml = _subagents_config_toml(True, 0)
+        assert "max_concurrent_threads_per_session" not in toml
+        assert json.dumps(PROACTIVE_DELEGATION_TEXT) in toml

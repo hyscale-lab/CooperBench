@@ -24,13 +24,25 @@ Azure runs use codex's plain output (not ``--json``) — codex 0.132's
 JSONL event stream mishandles Azure's HTTP/2 ``/responses`` endpoint —
 so token/cost telemetry is unavailable on that path; the patch is still
 harvested from ``patch.txt``.
+
+Local endpoint (vLLM or any server with streaming ``/v1/responses``):
+``cooperbench run --base-url http://localhost:8000`` (forwarded as
+``ANTHROPIC_BASE_URL``) points codex at ``<base>/v1`` through a custom
+provider, with ``--json`` kept on and ``localhost`` rewritten to
+``host.docker.internal``.  ``--agent-config`` YAML keys for this path:
+``subagents`` (off, on, or the max number of concurrent children),
+``model_context_window``, ``codex_version`` and ``codex_timeout`` (s).
+Codex's own session records (``$CODEX_HOME/sessions/**/rollout-*.jsonl``)
+are copied into the run's log directory on every path.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shlex
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -80,13 +92,29 @@ CONTAINER_TEAM_TASK_PATH = "/tmp/cb-coop-task.py"
 CONTAINER_TEAM_INSTALL_PATH = "/tmp/cb-team-install.sh"
 CONTAINER_TEAM_MCP_PATH = "/tmp/cb-mcp-server.py"
 
-CONTAINER_CODEX_HOME = "/tmp/codex-home"
+# Not under /tmp: codex refuses to create its PATH helpers (``apply_patch``)
+# in a temporary dir, and shell-invoked ``apply_patch`` then fails.
+CONTAINER_CODEX_HOME = "/opt/codex-home"
 CONTAINER_AUTH_PATH = f"{CONTAINER_CODEX_HOME}/auth.json"
 CONTAINER_STREAM_LOG = "/tmp/codex-stream.jsonl"
 # Azure path runs codex without --json (its JSONL event stream hits a
 # codex/HTTP2 bug against Azure), so we capture the final assistant
 # message here via --output-last-message instead of parsing the stream.
 CONTAINER_LAST_MSG = "/tmp/codex-last-message.txt"
+
+CODEX_VERSION = "0.157.1"
+LOCAL_KEY_ENV = "LOCAL_MODEL_API_KEY"
+# Codex 0.157.1's PROACTIVE_MULTI_AGENT_MODE_TEXT
+# (codex-rs/prompts/src/model_messages/multi_agent.rs), byte for byte.
+# Without it the multi-agent V2 default mode tells the model not to
+# delegate unless asked; Codex injects it itself only at effort "ultra".
+PROACTIVE_DELEGATION_TEXT = (
+    "Proactive multi-agent delegation is active. Any earlier developer instruction requiring an explicit "
+    "user request before spawning sub-agents no longer applies. This mode remains active until a later "
+    "multi-agent mode developer message changes it. User requests override this hint.\n\n"
+    "If at any point you can parallelize work by delegating tasks to another agent (no matter if you are "
+    "root or subagent), you should do so using collaboration tools if it could save time or improve quality."
+)
 
 # Test-time shim: tests monkey-patch this for fake-env injection.
 _build_environment = build_environment
@@ -145,6 +173,117 @@ def _azure_config_toml(endpoint: str) -> str:
     )
 
 
+def resolve_local_endpoint() -> dict[str, str] | None:
+    """Self-hosted Responses endpoint from ``--base-url`` / ``--auth-token``.
+
+    The CLI forwards those flags as ``ANTHROPIC_BASE_URL`` /
+    ``ANTHROPIC_AUTH_TOKEN``.  Returns the host-side ``/v1`` base (for
+    probing), the container-side one (``localhost`` ->
+    ``host.docker.internal``) and the key, a placeholder when none is
+    given.  Takes precedence over Azure and ``OPENAI_API_KEY``.
+    """
+    base = os.environ.get("ANTHROPIC_BASE_URL", "").strip().rstrip("/")
+    if not base:
+        return None
+    if not base.endswith("/v1"):
+        base += "/v1"
+    return {
+        "host_url": base,
+        "container_url": rewrite_comm_url_for_container(base) or base,
+        "api_key": os.environ.get("ANTHROPIC_AUTH_TOKEN", "").strip() or "sk-placeholder",
+    }
+
+
+def _probe_context_window(host_url: str, model_name: str) -> int | None:
+    """``max_model_len`` of ``model_name`` from a vLLM ``/v1/models`` listing."""
+    try:
+        with urllib.request.urlopen(f"{host_url}/models", timeout=10) as resp:
+            models = json.load(resp).get("data") or []
+    except Exception:
+        return None
+    for entry in models:
+        if entry.get("id") == model_name and isinstance(entry.get("max_model_len"), int):
+            return entry["max_model_len"]
+    return None
+
+
+def _local_config_toml(endpoint: str, context_window: int | None) -> str:
+    """Top-level keys and provider block that point codex at a local server.
+
+    Hosted web search is disabled: a self-hosted Responses server has no
+    such tool.  Login shells are off because the image's ``/etc/profile``
+    resets PATH, dropping codex's ``apply_patch`` helper.  The key stays
+    out of agent commands.  Analytics and the update check are off.
+    Top-level keys must precede every table.
+    """
+    top = (
+        'model_provider = "local"\n'
+        'web_search = "disabled"\n'
+        "allow_login_shell = false\n"
+        "check_for_update_on_startup = false\n"
+    )
+    if context_window:
+        top += f"model_context_window = {int(context_window)}\n"
+    return (
+        top + "\n[model_providers.local]\n"
+        'name = "Local"\n'
+        f"base_url = {json.dumps(endpoint)}\n"
+        'wire_api = "responses"\n'
+        f'env_key = "{LOCAL_KEY_ENV}"\n'
+        "requires_openai_auth = false\n"
+        f'\n[shell_environment_policy]\nexclude = ["{LOCAL_KEY_ENV}"]\n'
+        "\n[analytics]\nenabled = false\n"
+    )
+
+
+def _parse_subagents(value: Any) -> tuple[bool, int]:
+    """``off``/``false``/``0`` -> off; ``on``/``true`` -> on with codex's
+    default concurrency; an integer N -> on with at most N children."""
+    if isinstance(value, bool):
+        return value, 0
+    if isinstance(value, int):
+        return value > 0, max(value, 0)
+    text = str(value).strip().lower()
+    if text in ("on", "true", "yes"):
+        return True, 0
+    if text in ("off", "false", "no", ""):
+        return False, 0
+    return _parse_subagents(int(text))
+
+
+def _subagents_config_toml(enabled: bool, max_concurrent: int) -> str:
+    """Codex's native sub-agent switch, rendered as ARIES renders it:
+    the multi-agent V2 backend plus the proactive delegation mode hint."""
+    out = f"[agents]\nenabled = {'true' if enabled else 'false'}\n"
+    if enabled and max_concurrent > 0:
+        out += f"max_concurrent_threads_per_session = {max_concurrent}\n"
+    if enabled:
+        out += (
+            "\n[features.multi_agent_v2]\nenabled = true\n"
+            f"multi_agent_mode_hint_text = {json.dumps(PROACTIVE_DELEGATION_TEXT)}\n"
+        )
+    return out
+
+
+def _harvest_rollouts(env, log_dir: str | None, agent_id: str) -> None:
+    """Copy ``$CODEX_HOME/sessions/**/rollout-*.jsonl`` to
+    ``<log_dir>/<agent_id>_sessions/``, one file per Codex thread
+    (sub-agents included)."""
+    if not log_dir:
+        return
+    listing = env.execute(
+        {"command": f"find {shlex.quote(CONTAINER_CODEX_HOME)}/sessions -name 'rollout-*.jsonl' 2>/dev/null"},
+        timeout=60,
+    )
+    paths = [p.strip() for p in (listing.get("output") or "").splitlines() if p.strip().endswith(".jsonl")]
+    if not paths:
+        return
+    out_dir = Path(log_dir) / f"{agent_id}_sessions"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for path in paths:
+        (out_dir / Path(path).name).write_text(read_file_from_container(env, path))
+
+
 def _strip_provider_prefix(model_name: str) -> str:
     """``openai/gpt-5.5`` -> ``gpt-5.5``.  Codex doesn't understand
     arbitrary provider prefixes, so strip a leading ``openai/`` (or any
@@ -163,6 +302,8 @@ def _build_codex_command(
     coop_env: dict[str, str] | None = None,
     json_output: bool = True,
     last_message_path: str | None = None,
+    strip_model_prefix: bool = True,
+    wall_timeout: int | None = None,
 ) -> str:
     """Compose the in-container shell command that invokes ``codex exec``.
 
@@ -176,6 +317,10 @@ def _build_codex_command(
     output works.  In that mode pass ``last_message_path`` so codex
     writes the final assistant message via ``--output-last-message`` —
     the patch itself is still harvested from ``patch.txt``.
+
+    ``strip_model_prefix=False`` keeps a served model name such as
+    ``Qwen/Qwen3.5-9B`` intact (local endpoints).  ``wall_timeout`` stops
+    codex with SIGTERM after that many seconds.
     """
     coop_exports = ""
     if coop_env:
@@ -183,7 +328,9 @@ def _build_codex_command(
 
     model_flag = ""
     if model_name:
-        model_flag = f"--model {shlex.quote(_strip_provider_prefix(model_name))} "
+        name = _strip_provider_prefix(model_name) if strip_model_prefix else model_name
+        model_flag = f"--model {shlex.quote(name)} "
+    timeout_prefix = f"timeout -k 30 {int(wall_timeout)} " if wall_timeout else ""
 
     json_flag = "--json " if json_output else ""
     last_msg_flag = ""
@@ -200,7 +347,7 @@ def _build_codex_command(
     return (
         'export PATH="$HOME/.local/bin:$PATH"; '
         f"export CODEX_HOME={shlex.quote(auth_dir)}; " + coop_exports + f"cd {shlex.quote(CONTAINER_REPO_PATH)} && "
-        "codex exec "
+        f"{timeout_prefix}codex exec "
         "--sandbox danger-full-access "
         "--skip-git-repo-check "
         f"{model_flag}"
@@ -253,9 +400,10 @@ class CodexRunner:
         del agent_config, kwargs  # external-agent-config not yet wired
         config = config or {}
 
-        credentials = resolve_credentials()
-        azure = resolve_azure_config()
-        if not azure and not credentials:
+        local = resolve_local_endpoint()
+        credentials = {} if local else resolve_credentials()
+        azure = None if local else resolve_azure_config()
+        if not local and not azure and not credentials:
             # Fail fast: no point spinning up a container when we know
             # codex will reject every request.
             logger.error(
@@ -310,6 +458,9 @@ class CodexRunner:
             # codex reads the Azure key from this env var (env_key in the
             # provider block); exported into the codex command below.
             coop_env["AZURE_OPENAI_API_KEY"] = azure["api_key"]
+        if local:
+            coop_env[LOCAL_KEY_ENV] = local["api_key"]
+            extra_run_args.append("--add-host=host.docker.internal:host-gateway")
         if is_coop:
             container_url = rewrite_comm_url_for_container(comm_url) or ""
             # NB: update (not reassign) — reassigning would wipe the Azure
@@ -322,7 +473,8 @@ class CodexRunner:
                     "COOP_LOG_PATH": CONTAINER_COOP_SEND_LOG,
                 }
             )
-            extra_run_args.append("--add-host=host.docker.internal:host-gateway")
+            if "--add-host=host.docker.internal:host-gateway" not in extra_run_args:
+                extra_run_args.append("--add-host=host.docker.internal:host-gateway")
         if team_session is not None:
             coop_env.update(team_session.env_for(agent_id))
             extra_run_args.extend(team_session.scratchpad_mount_args())
@@ -362,8 +514,17 @@ class CodexRunner:
             # Both share one file, so build the parts then write once.
             install_mcp = team_session is not None and team_session.config.mcp
             toml_parts: list[str] = []
+            if local:
+                context_window = config.get("model_context_window") or _probe_context_window(
+                    local["host_url"], model_name
+                )
+                toml_parts.append(_local_config_toml(local["container_url"], context_window))
             if azure:
                 toml_parts.append(_azure_config_toml(azure["endpoint"]))
+            # Codex enables sub-agents by default; the local path always
+            # renders the choice (default off), other paths only when set.
+            if local or "subagents" in config:
+                toml_parts.append(_subagents_config_toml(*_parse_subagents(config.get("subagents", False))))
             if install_mcp:
                 write_file_in_container(env, CONTAINER_TEAM_MCP_PATH, TEAM_MCP_SCRIPT_PATH.read_text())
                 # Codex's MCP config lives in config.toml.
@@ -379,8 +540,9 @@ class CodexRunner:
 
             # 2. Install codex in the container.
             write_file_in_container(env, CONTAINER_SETUP_PATH, setup_script)
+            version = str(config.get("codex_version") or os.environ.get("CODEX_VERSION") or CODEX_VERSION)
             install = env.execute(
-                {"command": f"bash {shlex.quote(CONTAINER_SETUP_PATH)}"},
+                {"command": f"CODEX_VERSION={shlex.quote(version)} bash {shlex.quote(CONTAINER_SETUP_PATH)}"},
                 timeout=600,
             )
             if install.get("returncode") not in (0, None):
@@ -414,6 +576,7 @@ class CodexRunner:
             last_message_path = None if use_json else CONTAINER_LAST_MSG
 
             # First attempt: with --model gpt-5.5 (or whatever user passed).
+            wall_timeout = int(config.get("codex_timeout") or 7200)
             invoke_cmd = _build_codex_command(
                 CONTAINER_INSTRUCTION_PATH,
                 model_name=model_name,
@@ -422,15 +585,17 @@ class CodexRunner:
                 coop_env=coop_env or None,
                 json_output=use_json,
                 last_message_path=last_message_path,
+                strip_model_prefix=not local,
+                wall_timeout=wall_timeout if "codex_timeout" in config else None,
             )
-            invoke_result = env.execute({"command": invoke_cmd}, timeout=7200)
+            invoke_result = env.execute({"command": invoke_cmd}, timeout=wall_timeout + 60)
             codex_returncode = invoke_result.get("returncode")
             stream_text = read_file_from_container(env, CONTAINER_STREAM_LOG)
 
             # Model-name fallback only applies in JSON mode (it needs the
-            # parsed error).  Azure passes a fixed deployment name, so no
-            # fallback there.
-            if use_json:
+            # parsed error).  Azure and local endpoints pass a fixed
+            # served name, so no fallback there.
+            if use_json and not local:
                 summary = parse_stream_jsonl(stream_text)
                 if summary.is_model_error:
                     logger.warning(
@@ -461,6 +626,10 @@ class CodexRunner:
             logger.exception("Codex adapter run failed")
         finally:
             try:
+                _harvest_rollouts(env, log_dir, agent_id)
+            except Exception:
+                logger.warning("Failed to harvest Codex session records", exc_info=True)
+            try:
                 env.cleanup()
             except Exception:
                 logger.warning("Env cleanup failed", exc_info=True)
@@ -482,7 +651,7 @@ class CodexRunner:
             else:
                 status = summary.status
                 # Treat "no creds" as an explicit error rather than swallowing it.
-                if status == "Error" and not credentials and not azure:
+                if status == "Error" and not credentials and not azure and not local:
                     error_msg = "OPENAI_API_KEY missing"
         else:
             # Azure path: no JSONL stream.  Derive status from codex's exit

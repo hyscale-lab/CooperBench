@@ -127,3 +127,96 @@ logs/<run-name>/coop/<repo>/<task>/<features>/
 
 The `*_session.jsonl` files are the most useful — one JSON line per
 tool call, tool result, or assistant message.
+
+## Codex CLI against a local Responses endpoint (`-a codex`)
+
+The `codex` adapter can drive the OpenAI Codex CLI (pinned to 0.157.1)
+against any server with streaming `/v1/responses` and tool calls, such as
+vLLM started with `--enable-auto-tool-choice --tool-call-parser
+qwen3_coder --reasoning-parser qwen3`. The same `--base-url` /
+`--auth-token` flags select it; `/v1` is appended when missing.
+
+The task container reaches the host through the Docker bridge gateway
+(`host.docker.internal`, usually `172.17.0.1`), so the server or the SSH
+tunnel in front of it must listen there. A listener on `127.0.0.1` only is
+unreachable from containers. Bind to `172.17.0.1`, not `0.0.0.0`, to keep
+an unauthenticated endpoint off the network:
+
+```bash
+# e.g. a tunnel to an engine on a cluster node
+ssh -N -L 172.17.0.1:18000:<engine-node>:8000 <login-host>
+```
+
+Per-run options go in an `--agent-config` YAML file:
+
+| Key | Values | Default |
+| --- | --- | --- |
+| `subagents` | `off`, `on`, or N (on, at most N concurrent children) | `off` on this path |
+| `model_context_window` | tokens | `max_model_len` from the server's `/v1/models` |
+| `codex_timeout` | seconds before codex is stopped | 7200 (no in-container stop) |
+| `codex_version` | npm version of `@openai/codex` | `0.157.1`, or host `CODEX_VERSION` |
+
+### Solo, sub-agents off
+
+```bash
+printf 'subagents: off\ncodex_timeout: 1800\n' > codex-off.yaml
+cooperbench run -n qwen-codex-solo -a codex -m qwen38-27b-fp8 \
+  --base-url http://172.17.0.1:18000 --agent-config codex-off.yaml \
+  --setting solo -s flash -r samuelcolvin_dirty_equals_task -t 43 -f 2,3
+```
+
+### Solo, sub-agents on
+
+```bash
+printf 'subagents: 4\ncodex_timeout: 1800\n' > codex-sub.yaml
+cooperbench run -n qwen-codex-solo-sub -a codex -m qwen38-27b-fp8 \
+  --base-url http://172.17.0.1:18000 --agent-config codex-sub.yaml \
+  --setting solo -s flash -r samuelcolvin_dirty_equals_task -t 43 -f 2,3
+```
+
+### Coop
+
+Redis must also be reachable from the containers. If `--redis` does not
+answer, `cooperbench` starts its own Redis published on all interfaces,
+so start one on the bridge first:
+
+```bash
+docker run -d --name cb-redis -p 172.17.0.1:6379:6379 redis:7-alpine
+cooperbench run -n qwen-codex-coop -a codex -m qwen38-27b-fp8 \
+  --base-url http://172.17.0.1:18000 --agent-config codex-off.yaml \
+  --setting coop --redis redis://172.17.0.1:6379 \
+  -s flash -r samuelcolvin_dirty_equals_task -t 43 -f 2,3
+```
+
+Score with `cooperbench eval -n <run name>` (or drop `--no-auto-eval`).
+
+### What the adapter writes
+
+`$CODEX_HOME/config.toml` (`CODEX_HOME=/opt/codex-home` in the container)
+gets a `local` provider (`wire_api = "responses"`, placeholder key in
+`LOCAL_MODEL_API_KEY`, excluded from agent commands), hosted web search,
+login shells, analytics and the update check off, the context window, and
+the sub-agent block. Sub-agents on renders what ARIES renders: `[agents]
+enabled = true`, `max_concurrent_threads_per_session = N`, and
+`[features.multi_agent_v2]` with Codex's proactive delegation hint. Off is
+`[agents] enabled = false`. `codex exec` keeps `--json`.
+
+### Logs
+
+- `<agent>_stream.jsonl`: the parent's `codex exec --json` events. Its
+  token usage covers the parent's own requests only, not its children.
+- `<agent>_sessions/rollout-*.jsonl`: one Codex session record per thread,
+  with every model input and tool call. A child's first line
+  (`session_meta`) carries `parent_thread_id`, `thread_source:
+  "subagent"` and `agent_path` (e.g. `/root/child1`); the parent's has
+  neither. Children run in the same container and working tree.
+
+### Sub-agent tool format
+
+Codex sends the collaboration tools (`spawn_agent`, `wait_agent`,
+`send_message`, ...) as one Responses tool of type `namespace`. The server
+must present them to the model and return calls with `namespace:
+"collaboration"`; vLLM does this by flattening names to
+`collaboration__spawn_agent` and mapping calls back. A call returned as a
+bare `spawn_agent` is rejected by Codex (`unsupported call:
+spawn_agent` on stderr).
